@@ -34,6 +34,40 @@ pio run -e micro_oled -t upload \
   --upload-port /dev/tty.usbserial-5552BE2616
 ```
 
+## Final status
+
+All four OLEDs have been shown to work and to be driven at the same time:
+two 0.49" 64 x 32 modules and two 0.91" 128 x 32 modules, in parallel on the
+Grove bus, all at `0x3C`. The sections from "Displays tested" through
+"Recommended next checks" below are the history of the investigation into the
+second 0.49" module and are kept for reference.
+
+- **Root cause of the second 0.49" module's behaviour:** a bad solder joint,
+  from manufacture, on the module's pre-installed header. This explains the
+  intermittent ACKs, the unrepeatable raw flash results, and why no software
+  sequencing change gave consistent behaviour. A broken jumper wire (SDA to the
+  breadboard) later caused a similar silent bus on a 0.91" board. When a module
+  is intermittent, check solder joints and continuity before changing firmware.
+- The "charge pump lost at power-up" hypothesis below was implemented
+  (`sendOledWhite()` resends the full sequence) but turned out not to be the
+  cause. The solder joint was. The resend is harmless and was kept.
+- The Stick's own LCD going blank was a separate problem: the AXP192 keeps its
+  state across ESP32 resets, so the backlight rail can stay off. Every status
+  screen now re-asserts `SetLDO2(true)` and `ScreenBreath(100)`. A 6 second
+  power-button hold resets the power chip.
+- Limitation: on a shared bus and address, only one panel type can display
+  correctly at a time (see "Four displays on one bus"). A TCA9548A I2C
+  multiplexer would be needed for all four to be correct simultaneously.
+
+### PlatformIO environments
+
+| Environment | Source | Purpose |
+| --- | --- | --- |
+| `micro_oled` | `src/main_micro.cpp` | 0.49" 64 x 32 bring-up and raw diagnostics |
+| `oled91` | `src/main_oled91.cpp` | 0.91" 128 x 32 bring-up with I2C scan |
+| `all_oleds` | `src/main_all_oleds.cpp` | all four displays; B = profile, A = mode |
+| `release` | everything except the three above | the main application |
+
 ## Build isolation
 
 `platformio.ini` contains a separate `micro_oled` environment. Its
@@ -279,6 +313,7 @@ lower-level intermittent or state-dependent issue. Possible causes include:
 - A controller variant not correctly identified by its listing.
 - A non-standard display-RAM layout or required initialization sequence.
 - A module fault affecting RAM data while still accepting control commands.
+  (This was close: the fault was a bad header solder joint.)
 - Remaining intermittent electrical behavior, because ACK failures were seen
   during earlier tests.
 
@@ -314,7 +349,7 @@ bus-recovery and RAM-test code. It now contains only:
 Both `micro_oled` and `release` environments build cleanly (`micro_oled` verified
 after the cleanup).
 
-## Untested hypothesis: charge pump lost at power-up
+## Disproved hypothesis: charge pump lost at power-up (real cause: solder joint)
 
 The one-shot setup (`0xAE, 0x8D, 0x14, 0xAF, 0xA5`) was previously sent only
 once at the start of diagnostic mode, immediately after boot. The later toggle
@@ -329,14 +364,14 @@ plus single probe would be too short to cover that.
 
 Firmware change made to test this: `sendOledWhite()` now re-sends the complete
 sequence, including `0x8D, 0x14`, on every white phase, so the module should
-start flashing as soon as it becomes ready regardless of boot timing. **Not yet
-flashed or verified on hardware.**
+start flashing as soon as it becomes ready regardless of boot timing. The change is still in the firmware, but the real cause was the module's bad
+header solder joint (see Final status), not charge-pump timing.
 
 If it works, the same late-readiness might explain framebuffer failures too:
 `startNormalMode()` runs `display.begin()` once, so a delay or retry before it
 may be needed. If it does not work, continue with the checks below.
 
-## Recommended next checks
+## Recommended next checks (historical)
 
 0. Flash the current firmware (`pio run -e micro_oled -t upload`) and see
    whether the flasher now runs on the second module from a cold boot. Also try
@@ -359,3 +394,44 @@ may be needed. If it does not work, continue with the checks below.
 Swapping only the OLED module between the working and failing cases is the most
 useful next experiment because it separates software, M5StickC Plus, cable, and
 module faults with minimal ambiguity.
+
+## Additional displays: 0.91-inch 128 x 32 SSD1306
+
+- Same Grove pins (SDA 32, SCL 33), address `0x3C`, 100 kHz.
+- Test source `src/main_oled91.cpp`, PlatformIO environment `oled91`
+  (driver `U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C`). It scans `0x08`-`0x77`
+  and reports the first ACK on the Stick screen and on serial.
+- First board: the scan returned err 2 (NACK) for every address on both
+  SDA/SCL orders. The cause was a broken jumper wire (SDA from the display
+  board to the breadboard), found by continuity testing. After fixing it the
+  display worked. Err 2 on every address means the bus is idle but nothing is
+  answering: check power and continuity before suspecting firmware.
+- A second identical board was tested next and also worked.
+
+## Four displays on one bus
+
+Two 0.49" (64 x 32) and two 0.91" (128 x 32) panels are connected in parallel
+on the Grove bus. All answer at `0x3C`, so every write reaches all four and
+they mirror each other. All four light up.
+
+Test source `src/main_all_oleds.cpp`, environment `all_oleds`:
+
+- Button B: switch profile MICRO (64 x 32 driver) / NARROW (128 x 32 driver).
+  Each switch re-runs the driver's `begin()` (reconfiguring every panel) and
+  clears the full 128 x 32 RAM.
+- Button A: switch normal content / raw diagnostic flash.
+
+Observed on hardware:
+
+| Profile | 0.49" panels | 0.91" panels |
+| --- | --- | --- |
+| MICRO | correct | not full width or height; only the lower part of the animation is visible; stale pixels at the edges before RAM clearing was added |
+| NARROW | graphics zoomed into the bottom-right quadrant | full width, correct |
+
+This follows from the two drivers' init sequences. They differ in the COM pin
+configuration (`0xDA`: `0x12` for the 64 x 32 driver, `0x02` for the 128 x 32
+driver), pre-charge and VCOMH, and the 64 x 32 driver writes with a 32-column
+offset. The controller keeps whichever settings were sent last, so one panel
+type is always wrong when both share a bus and an address. Showing a correct
+image on all four at once needs separate buses, for example a TCA9548A
+I2C multiplexer.
